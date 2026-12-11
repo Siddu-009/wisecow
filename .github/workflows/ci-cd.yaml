@@ -12,12 +12,27 @@ on:
 
 permissions:
   contents: read
-  packages: write
+
+concurrency:
+  group: wisecow-kubernetes-deployment
+  cancel-in-progress: false
 
 jobs:
+
+  # ==========================================
+  # JOB 1: BUILD AND PUSH DOCKER IMAGE
+  # ==========================================
+
   build-and-push:
     name: Build and Push Docker Image
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
 
     steps:
       - name: Checkout source code
@@ -32,6 +47,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -40,8 +56,13 @@ jobs:
             ghcr.io/siddu-009/wisecow:latest
             ghcr.io/siddu-009/wisecow:${{ github.sha }}
 
+  # ==========================================
+  # JOB 2: DEPLOY TO KUBERNETES
+  # ==========================================
+
   deploy-to-kubernetes:
     name: Deploy to Docker Desktop Kubernetes
+
     needs: build-and-push
 
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -49,63 +70,203 @@ jobs:
     runs-on: [self-hosted, Windows, X64]
 
     steps:
+
+      # ------------------------------------------
+      # STEP 1: VERIFY KUBERNETES
+      # ------------------------------------------
+
       - name: Verify Kubernetes connection
+        shell: powershell
         run: |
           kubectl config current-context
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Unable to connect to Kubernetes."
+          }
+
           kubectl get nodes
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Kubernetes nodes are unavailable."
+          }
+
           kubectl get deployment wisecow-deployment
 
-      - name: Deploy new image to Kubernetes
-        id: deploy
-        run: |
-          kubectl set image deployment/wisecow-deployment wisecow=ghcr.io/siddu-009/wisecow:${{ github.sha }}
+          if ($LASTEXITCODE -ne 0) {
+              throw "Wisecow deployment not found."
+          }
 
-      - name: Wait for Kubernetes rollout with retries
-        id: rollout
+      # ------------------------------------------
+      # STEP 2: PREPARE IMMUTABLE IMAGE REFERENCE
+      # ------------------------------------------
+
+      - name: Prepare image digest
+        id: image
+        shell: powershell
+        run: |
+          $digest = "${{ needs.build-and-push.outputs.image_digest }}"
+
+          if ($digest -notmatch '^sha256:[a-f0-9]{64}$') {
+              throw "Invalid Docker image digest: $digest"
+          }
+
+          $image = "ghcr.io/siddu-009/wisecow@$digest"
+
+          Write-Host "Image to deploy: $image"
+
+          [System.IO.File]::AppendAllText(
+              $env:GITHUB_ENV,
+              "IMAGE=$image`n",
+              [System.Text.UTF8Encoding]::new($false)
+          )
+
+      # ------------------------------------------
+      # STEP 3: TEST IMAGE PULL BEFORE DEPLOYMENT
+      # ------------------------------------------
+
+      - name: Verify image availability in Kubernetes
+        id: preflight
         shell: powershell
         run: |
           $maxAttempts = 3
+          $image = $env:IMAGE
+          $success = $false
 
           for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
-              Write-Host "Rollout attempt $attempt of $maxAttempts"
 
-              kubectl rollout status deployment/wisecow-deployment --timeout=120s
+              $testPod = "wisecow-preflight-${{ github.run_id }}-${{ github.run_attempt }}-$attempt"
+
+              Write-Host "Image pull test $attempt of $maxAttempts"
+
+              kubectl run $testPod `
+                  --image=$image `
+                  --image-pull-policy=Always `
+                  --restart=Never `
+                  --command -- sh -c "sleep 120"
 
               if ($LASTEXITCODE -eq 0) {
-                  Write-Host "Deployment rollout successful."
-                  exit 0
-              }
 
-              Write-Host "Rollout attempt failed. Checking pods..."
+                  kubectl wait `
+                      --for=condition=Ready `
+                      "pod/$testPod" `
+                      --timeout=120s
 
-              $pods = kubectl get pods -l app=wisecow --no-headers
-
-              foreach ($pod in $pods) {
-                  $fields = $pod -split '\s+'
-
-                  if ($fields.Count -gt 2 -and $fields[2] -match 'ImagePullBackOff|ErrImagePull') {
-                      Write-Host "Deleting failed pod: $($fields[0])"
-                      kubectl delete pod $fields[0]
+                  if ($LASTEXITCODE -eq 0) {
+                      Write-Host "Image successfully pulled by Kubernetes."
+                      $success = $true
+                      kubectl delete pod $testPod --wait=true
+                      break
                   }
               }
 
+              Write-Host "Image preflight failed. Collecting diagnostics."
+
+              kubectl describe pod $testPod
+
+              kubectl delete pod $testPod `
+                  --ignore-not-found=true `
+                  --wait=true
+
               if ($attempt -lt $maxAttempts) {
-                  Write-Host "Waiting 15 seconds before retry..."
+                  Write-Host "Retrying image pull in 15 seconds."
                   Start-Sleep -Seconds 15
               }
           }
 
-          Write-Error "Deployment failed after $maxAttempts attempts."
-          exit 1
+          if (-not $success) {
+              throw "Kubernetes could not pull the image after three attempts. Existing application deployment was not changed."
+          }
+
+      # ------------------------------------------
+      # STEP 4: DEPLOY IMMUTABLE IMAGE
+      # ------------------------------------------
+
+      - name: Deploy new image to Kubernetes
+        id: deploy
+        shell: powershell
+        run: |
+          Write-Host "Deploying image: $env:IMAGE"
+
+          kubectl set image `
+              deployment/wisecow-deployment `
+              wisecow=$env:IMAGE
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Failed to update Kubernetes deployment."
+          }
+
+      # ------------------------------------------
+      # STEP 5: WAIT FOR ROLLOUT
+      # ------------------------------------------
+
+      - name: Wait for Kubernetes rollout
+        id: rollout
+        shell: powershell
+        run: |
+          kubectl rollout status `
+              deployment/wisecow-deployment `
+              --timeout=300s
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Kubernetes rollout failed."
+          }
+
+          Write-Host "Wisecow deployment completed successfully."
+
+      # ------------------------------------------
+      # STEP 6: COLLECT FAILURE DIAGNOSTICS
+      # ------------------------------------------
+
+      - name: Collect deployment failure diagnostics
+        if: failure() && steps.rollout.outcome == 'failure'
+        shell: powershell
+        run: |
+          Write-Host "Deployment failed. Collecting diagnostics."
+
+          kubectl get pods -l app=wisecow -o wide
+
+          kubectl describe deployment wisecow-deployment
+
+          kubectl get events --sort-by=.lastTimestamp
+
+      # ------------------------------------------
+      # STEP 7: ROLLBACK
+      # ------------------------------------------
 
       - name: Roll back failed deployment
         if: failure() && steps.rollout.outcome == 'failure'
+        shell: powershell
         run: |
+          Write-Host "Rolling back to previous working revision."
+
           kubectl rollout undo deployment/wisecow-deployment
-          kubectl rollout status deployment/wisecow-deployment --timeout=300s
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Kubernetes rollback command failed."
+          }
+
+          kubectl rollout status `
+              deployment/wisecow-deployment `
+              --timeout=300s
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Rollback did not complete successfully."
+          }
+
+          Write-Host "Previous deployment successfully restored."
+
+      # ------------------------------------------
+      # STEP 8: VERIFY SUCCESSFUL DEPLOYMENT
+      # ------------------------------------------
 
       - name: Verify deployed pods
         if: success()
+        shell: powershell
         run: |
           kubectl get pods -l app=wisecow
+
           kubectl get deployment wisecow-deployment
+
+          kubectl get service wisecow-service
+
+          Write-Host "Wisecow CI/CD deployment completed."
