@@ -50,14 +50,28 @@ jobs:
 
     steps:
       - name: Verify Kubernetes connection
-        run: kubectl get nodes
+        run: |
+          kubectl config current-context
+          kubectl get nodes
+          kubectl get deployment wisecow-deployment
 
       - name: Deploy new image to Kubernetes
+        id: deploy
         run: |
           kubectl set image deployment/wisecow-deployment wisecow=ghcr.io/siddu-009/wisecow:${{ github.sha }}
 
       - name: Wait for Kubernetes rollout
-        run: kubectl rollout status deployment/wisecow-deployment --timeout=180s
+        id: rollout
+        run: |
+          kubectl rollout status deployment/wisecow-deployment --timeout=180s
+
+      - name: Roll back failed deployment
+        if: failure() && steps.rollout.outcome == 'failure'
+        run: |
+          kubectl rollout undo deployment/wisecow-deployment
+          kubectl rollout status deployment/wisecow-deployment --timeout=180s
 
       - name: Verify deployed pods
-        run: kubectl get pods -l app=wisecow
+        run: |
+          kubectl get pods -l app=wisecow
+          kubectl get deployment wisecow-deployment

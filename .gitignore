@@ -1,0 +1,5 @@
+
+# Local TLS certificates and private keys
+certs/
+
+actions-runner/
