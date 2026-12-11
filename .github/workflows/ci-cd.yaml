@@ -1,5 +1,5 @@
 
-name: Wisecow CI - Build and Push Docker Image
+name: Wisecow CI/CD Pipeline
 
 on:
   push:
@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   build-and-push:
+    name: Build and Push Docker Image
     runs-on: ubuntu-latest
 
     steps:
@@ -38,3 +39,25 @@ jobs:
           tags: |
             ghcr.io/siddu-009/wisecow:latest
             ghcr.io/siddu-009/wisecow:${{ github.sha }}
+
+  deploy-to-kubernetes:
+    name: Deploy to Docker Desktop Kubernetes
+    needs: build-and-push
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: [self-hosted, Windows, X64]
+
+    steps:
+      - name: Verify Kubernetes connection
+        run: kubectl get nodes
+
+      - name: Deploy new image to Kubernetes
+        run: |
+          kubectl set image deployment/wisecow-deployment wisecow=ghcr.io/siddu-009/wisecow:${{ github.sha }}
+
+      - name: Wait for Kubernetes rollout
+        run: kubectl rollout status deployment/wisecow-deployment --timeout=180s
+
+      - name: Verify deployed pods
+        run: kubectl get pods -l app=wisecow
