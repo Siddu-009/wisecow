@@ -1,46 +1,57 @@
+
 #!/usr/bin/env bash
 
+set -e
+
 SRVPORT=4499
-RSPFILE=response
-
-rm -f $RSPFILE
-mkfifo $RSPFILE
-
-get_api() {
-	read line
-	echo $line
-}
-
-handleRequest() {
-    # 1) Process the request
-	get_api
-	mod=`fortune`
-
-cat <<EOF > $RSPFILE
-HTTP/1.1 200
-
-
-<pre>`cowsay $mod`</pre>
-EOF
-}
 
 prerequisites() {
-	command -v cowsay >/dev/null 2>&1 &&
-	command -v fortune >/dev/null 2>&1 || 
-		{ 
-			echo "Install prerequisites."
-			exit 1
-		}
+    for cmd in fortune cowsay python3; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            echo "Missing prerequisite: $cmd"
+            exit 1
+        fi
+    done
 }
 
-main() {
-	prerequisites
-	echo "Wisdom served on port=$SRVPORT..."
+prerequisites
 
-	while [ 1 ]; do
-		cat $RSPFILE | nc -lN $SRVPORT | handleRequest
-		sleep 0.01
-	done
-}
+echo "Wisecow server starting on port=$SRVPORT..."
 
-main
+exec python3 -u -c '
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import subprocess
+
+class WisecowHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        try:
+            result = subprocess.run(
+                ["cowsay", subprocess.check_output(
+                    ["fortune"], text=True
+                ).strip()],
+                capture_output=True,
+                text=True,
+                check=True
+            )
+
+            body = (
+                "<html><body><h2>Wisecow says:</h2><pre>"
+                + result.stdout
+                + "</pre></body></html>"
+            ).encode("utf-8")
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        except Exception as error:
+            self.send_error(500, str(error))
+
+    def log_message(self, format, *args):
+        print(format % args, flush=True)
+
+HTTPServer(("0.0.0.0", 4499), WisecowHandler).serve_forever()
+'
