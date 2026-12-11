@@ -46,15 +46,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      
       - name: Build and push Docker image
         id: build
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64
+          provenance: false
           push: ${{ github.event_name != 'pull_request' }}
           tags: |
             ghcr.io/siddu-009/wisecow:latest
             ghcr.io/siddu-009/wisecow:${{ github.sha }}
+
 
   # ==========================================
   # JOB 2: DEPLOY TO KUBERNETES
