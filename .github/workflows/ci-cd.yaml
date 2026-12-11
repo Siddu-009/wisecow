@@ -60,10 +60,43 @@ jobs:
         run: |
           kubectl set image deployment/wisecow-deployment wisecow=ghcr.io/siddu-009/wisecow:${{ github.sha }}
 
-      - name: Wait for Kubernetes rollout
+      - name: Wait for Kubernetes rollout with retries
         id: rollout
+        shell: powershell
         run: |
-          kubectl rollout status deployment/wisecow-deployment --timeout=300s
+          $maxAttempts = 3
+
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+              Write-Host "Rollout attempt $attempt of $maxAttempts"
+
+              kubectl rollout status deployment/wisecow-deployment --timeout=120s
+
+              if ($LASTEXITCODE -eq 0) {
+                  Write-Host "Deployment rollout successful."
+                  exit 0
+              }
+
+              Write-Host "Rollout attempt failed. Checking pods..."
+
+              $pods = kubectl get pods -l app=wisecow --no-headers
+
+              foreach ($pod in $pods) {
+                  $fields = $pod -split '\s+'
+
+                  if ($fields.Count -gt 2 -and $fields[2] -match 'ImagePullBackOff|ErrImagePull') {
+                      Write-Host "Deleting failed pod: $($fields[0])"
+                      kubectl delete pod $fields[0]
+                  }
+              }
+
+              if ($attempt -lt $maxAttempts) {
+                  Write-Host "Waiting 15 seconds before retry..."
+                  Start-Sleep -Seconds 15
+              }
+          }
+
+          Write-Error "Deployment failed after $maxAttempts attempts."
+          exit 1
 
       - name: Roll back failed deployment
         if: failure() && steps.rollout.outcome == 'failure'
@@ -72,6 +105,7 @@ jobs:
           kubectl rollout status deployment/wisecow-deployment --timeout=300s
 
       - name: Verify deployed pods
+        if: success()
         run: |
           kubectl get pods -l app=wisecow
           kubectl get deployment wisecow-deployment
