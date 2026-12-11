@@ -390,7 +390,8 @@ bash scripts/application_health.sh https://example.com
 For the local Docker Desktop HTTPS setup, with Traefik port-forward active:
 
 ```bash
-bash scripts/application_health.sh https://host.docker.internal:18443
+bash scripts/application_health.sh \
+  https://host.docker.internal:18443 wisecow.local
 ```
 
 The script uses `-k` for this local self-signed TLS test. Do not use certificate verification bypasses as a production security practice.
